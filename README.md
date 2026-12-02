@@ -1,85 +1,117 @@
-<p align="center">
-    <img
-        src="https://avatars.githubusercontent.com/u/155311177"
-        alt="AI4MDE studio"
-        width="64"
-    />
-</p>
+# LLM integration for AI4MDE Studio
 
-<h1 align="center">
-  AI4MDE &middot; <b>Studio</b>
-</h1>
+Master's thesis project: **Design Patterns for LLM Integration in Application Frameworks** (Leiden University, LIACS, 2026).
 
-<div align="center">
-  <strong>AI4MDE API & Editor</strong>
-</div>
+This repository is my fork of [ai4mde/studio](https://github.com/ai4mde/studio), an open-source environment in which users draw UML class, activity and use case diagrams and generate working Django prototypes from them. For the thesis I extended Studio so that LLM features can be declared on the domain model and are generated, with their runtime support, into the prototype application.
 
-<br/>
+> **Versions.** The submitted state is the tag [`thesis-final`](https://github.com/Bemmmgr/ai4mde-llm-integration/tree/thesis-final) (`4a8dd6a9`, 3 November 2026), identical to the branch `feature/XiangyuLi-2026-Thesis-AIIntegration` in the upstream repository. Commits after that tag are follow-up work in this fork only.
 
-AI4MDE is an open-source research initiative at [LIACS](https://liacs.leidenuniv.nl/) that aims to bridge the gap between AI and Model-Driven Engineering. AI4MDE is a web-based environment in which users can design and manage UML Class, Activity, and Use Case Diagrams via a user-friendly interface. The platform provides the option to generate fully functional Django software prototypes from these diagrams.  
+## The thesis in brief
 
-## ⚡️ Quick start
-To get up and running with the AI4MDE tool in no time, use the code below. For more explanations and environment requirements, read [setup](./docs/guides/source/setup.md) (you will need Docker, Git, and, if you are on Windows, WSL).
+Developers adding LLM features must decide how application data reaches the model, when calls are made, and how responses change application state. The thesis answers this with three connected artefacts:
 
-This delivery defaults to **real AI calls** for generated prototypes (`AI_RUNTIME_FAKE=0`). Configure your own provider keys before using the Library AI actions, or select fake mode as described below.
+- **A pattern catalogue** of eight LLM integration patterns drawn from literature and framework documentation. Each entry gives the problem, solution structure, applicability conditions and trade-offs.
+- **A reference architecture** showing how the patterns cooperate within a feature, and which responsibilities belong to shared framework support versus application logic.
+- **An implementation in AI4MDE Studio** of seven of the patterns, combined in two features of a generated library management application.
+
+The scope is application-controlled features (single calls and fixed chains), not agents. The checks demonstrate specified behaviour with controlled model responses; they do not evaluate the quality of generated content.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph Studio["AI4MDE Studio"]
+    Editor["Diagram editor<br/>ai_config on an attribute"] --> Validator["Shared config validator"]
+    Validator --> Generator["Prototype generator"]
+  end
+  Generator -->|"bindings + ai_runtime package"| Trigger
+  subgraph App["Generated Django application"]
+    Trigger["post_save receiver<br/>or member action"] --> Runtime["ai_runtime<br/>context, prompt, provider, parsing, chain"]
+    Runtime --> Outcome["RunOutcome<br/>status, proposed value, write flag"]
+    Outcome --> Write["Binding updates the field"]
+  end
+  Runtime <-->|"request / response"| LLM["OpenAI / Groq"]
+```
+
+An attribute in the domain model carries an `ai_config`: its trigger, context settings, prompt template, service profile and output constraints. The generator validates it, produces the event or action binding, and copies an `ai_runtime` package into the prototype, so the generated application runs its LLM features without depending on the Studio backend. Every run returns a `RunOutcome`; only the binding writes to the database.
+
+The library example uses two features:
+
+- **Late-return risk assessment.** Creating a book loan triggers an assessment (LOW, MEDIUM or HIGH with a reason) from the member's earlier, completed borrowings.
+- **Reading-plan generation.** A member asks for a plan; a fixed three-step chain infers preferences, recommends three titles, then orders them and writes a summary.
+
+## Patterns and where they live
+
+| Pattern | Implementation |
+|---|---|
+| Template-based prompt construction | Jinja2 template registry and renderer: [`api/model/llm/templates`](api/model/llm/templates), runtime renderer |
+| Context retrieval from application data | Domain-relationship context in Studio ([`api/model/llm/retrieval`](api/model/llm/retrieval)); time-bounded borrowing history in the runtime ([`ai_runtime_context.py.jinja2`](prototypes/backend/generation/templates/ai_runtime_context.py.jinja2)) |
+| Structured output handling | Staged JSON extraction, decoding and Pydantic validation: [`api/model/llm/parsers`](api/model/llm/parsers) |
+| Prompt chaining | Fixed-step chains: [`api/model/llm/chains`](api/model/llm/chains), [`ai_runtime_reading_plan.py.jinja2`](prototypes/backend/generation/templates/ai_runtime_reading_plan.py.jinja2) |
+| Declarative LLM configuration | Attribute-level `ai_config`, its editor ([`AiConfigSection.tsx`](frontend/src/lib/features/diagram/components/modals/EditNodeModal/components/EditAttributes/AiConfigSection.tsx)) and a validator shared by generation and runtime |
+| LLM service abstraction and selection | Routing by service profile, timeouts, no automatic retries: [`ai_runtime_routing.py.jinja2`](prototypes/backend/generation/templates/ai_runtime_routing.py.jinja2) |
+| Invocation binding | Generated `post_save` receiver and user action that hand the record and its configuration to the runtime |
+| Semantic caching | Design only, analysed in the thesis; not implemented |
+
+## Engineering decisions
+
+- **No information from the future.** Risk context uses only borrowings returned before the current loan date and excludes the current loan. Overdue days and per-category summaries are computed in code; the model only judges the level.
+- **Budgets instead of silent truncation.** Too much history or an over-long prompt skips the assessment and records why, rather than cutting the context.
+- **Untrusted output fails in stages.** JSON extraction, decoding and schema validation report separately. The reading plan's last step must be a permutation of the recommended titles. Any failed step stops the chain and keeps the stored value.
+- **AI failures and database writes are kept apart.** The runtime proposes a value; the binding writes it with `QuerySet.update()`, so a model error never hides a database error and no second save signal fires.
+- **Unsupported configuration is rejected at generation time**, so the generator never produces an application that cannot run.
+- **Reproducible checks.** Fake mode covers every business path without provider calls. A real-provider smoke requires a passing fake run on the same source fingerprint first. Invocation records separate logical calls, provider attempts and HTTP requests.
+
+## My contribution
+
+AI4MDE Studio is an existing research platform with contributions from many people since 2023. Its modelling interface, metamodel, project management, prototype generation pipeline and basic OpenAI and Groq calls were already in place.
+
+My work is the LLM integration layer described above, across three parts of the codebase: the Django API (`api/model/llm`), the prototype generator and its runtime templates (`prototypes/backend/generation`), and the React attribute editor. It also includes the library example ([`examples/library/bl1.2`](examples/library/bl1.2/README.md)) and the validation tooling ([`docs/evidence`](docs/evidence/readme.md)). In numbers: 71 commits, 107 files, +7,548 / −356 lines between the upstream base and `thesis-final`.
+
+## Validation
+
+| Check | Result |
+|---|---|
+| Business gates on a freshly generated library prototype, fake mode | 38 passed |
+| Attribute AI-configuration editor (Vitest, Testing Library) | 13 passed |
+| Validation tooling unit tests | 7 passed |
+| Real-provider smoke (Groq and OpenAI, five calls) | Passed on 23 October 2026 |
+
+Commands are in the [validation notes](docs/evidence/readme.md).
+
+## Running it
+
+Requires Docker with Compose and Git (WSL on Windows). See [setup](docs/guides/source/setup.md) for details.
 
 ```bash
-# Ensure that you have the Docker installed
-docker -v
-docker compose version
+git clone https://github.com/Bemmmgr/ai4mde-llm-integration.git
+cd ai4mde-llm-integration
 
-# Clone the delivery branch
-git clone --branch feature/XiangyuLi-2026-Thesis-AIIntegration https://github.com/ai4mde/studio.git
-cd studio
+# Local credentials file (Git-ignored); fill in OPENAI_API_KEY and GROQ_API_KEY,
+# or set AI_RUNTIME_FAKE=1 in config/prototypes.env to run without provider calls
+[ -f config/secrets.env ] || cp config/secrets.env.example config/secrets.env
 
-# Create a local credentials file without overwriting an existing one
-if [ ! -f config/secrets.env ]; then
-  cp config/secrets.env.example config/secrets.env
-fi
-
-# Before starting: fill in your own OPENAI_API_KEY and GROQ_API_KEY in
-# config/secrets.env, or set AI_RUNTIME_FAKE=1 in config/prototypes.env.
-
-# Build and start all the containers (add -d flag to start in background)
 docker compose up -d --build
-
-# To stop the containers, you can use
-docker compose down
 ```
 
-The clone command selects the published `feature/XiangyuLi-2026-Thesis-AIIntegration` branch. Local changes and commits that have not been pushed are not included in a fresh clone.
+Open [http://ai4mde.localhost](http://ai4mde.localhost); the login is in `config/api.env`. Upload `project.json` from [`examples/library/bl1.2`](examples/library/bl1.2/README.md) under Projects, then select **Generate Prototype** and **Run**.
 
-Now visit [http://ai4mde.localhost](http://ai4mde.localhost).
-<b>The login credentials can be found in `config/api.env`.</b>
+### AI credentials and modes
 
-- For explanations on using the diagram modelling features, see the [user guide](./docs/guides/source/users-guide.md).
+- `config/secrets.env` is never committed; each operator uses their own provider keys and account.
+- Real mode (`AI_RUNTIME_FAKE=0`) is the default. Missing or invalid keys make the AI actions fail; they do not fall back to fake mode. Fake mode returns fixed demonstration responses and does not run model inference.
+- After changing the mode, run `docker compose up -d studio-prototypes` and select **Run** again.
+- `docker compose down` keeps the PostgreSQL volume. Avoid `down -v`, which deletes it.
 
-- For an overview of the technical architecture, see [architecture](./docs/guides/source/architecture.md).
+More: [user guide](docs/guides/source/users-guide.md) · [architecture](docs/guides/source/architecture.md).
 
-- The [current Library example](./examples/library/bl1.2/README.md) includes the Studio project file and reproducible validation inputs.
+## Limitations
 
-- For current validation commands and the historical archive index, see [validation notes](./docs/evidence/readme.md).
+- Fixed chains only: no agents and no tool-calling loops. Retrieval follows model relationships and ORM queries; it is not vector search.
+- The configuration validator supports the two library features, not arbitrary feature definitions.
+- LLM calls run synchronously inside the request, and the risk assessment runs within the save transaction; there is no task queue or idempotency handling.
+- The checks verify structure and contracts, not whether a risk judgement or recommendation is good.
 
-## AI credentials and modes
+## Licence and credits
 
-`config/secrets.env` is a local, Git-ignored file. The committed example contains empty key values; cloning this branch does not supply the author's keys. Each operator must provide their own credentials, and real requests use that operator's provider account. Both Studio API and the prototype service load this file. Do not include it when sharing a folder or archive.
-
-With `AI_RUNTIME_FAKE=0`, Library risk assessment and reading-plan actions call the configured providers. Missing or invalid credentials cause the AI action to fail; they do not select fake mode automatically. The successful Library smoke performs five external calls: two risk assessments and three reading-plan steps.
-
-To try the generated Library without provider calls, change `AI_RUNTIME_FAKE` to `1` in your local `config/prototypes.env`. Keep `config/secrets.env` present; its key values may remain empty. Apply the environment change with:
-
-```bash
-docker compose up -d studio-prototypes
-```
-
-Then select **Run** for the prototype again in Studio. Set the value back to `0` and repeat these steps to return to real mode. Fake mode supplies fixed demonstration responses and does not perform model inference. This switch controls the generated prototype runtime; it does not disable every LLM feature in the Studio editor.
-
-The automated fake validation explicitly sets its own runtime mode, so it remains fake even when the delivery default is real. Real validation is a separate, explicit `--mode real` run; see [validation notes](./docs/evidence/readme.md).
-
-## PostgreSQL and persistent data
-
-Compose pins the verified PostgreSQL **18.3** image by multi-platform digest. It retains the named volume mounted at `/var/lib/postgresql`, with database files under `/var/lib/postgresql/18/docker`. Keep the version and volume layout together when updating the database image; this configuration does not migrate databases from older PostgreSQL major versions.
-
-`docker compose down` preserves the named database volume. Do not use `down -v` to switch AI modes or apply configuration changes: it removes that volume. Generated Library databases are separate SQLite files under the ignored `prototypes/generated_prototypes/` directory.
-
-- You can report issues using our [bug reporting board](https://github.com/orgs/ai4mde/projects/12). This is public for viewing, but requires us to add you as a collaborator in order to post a new issue. Please, contact someone from the course support team in order to be added.
+GPL-3.0, as the upstream project; see [LICENSE](LICENSE). AI4MDE Studio is developed by the AI4MDE initiative at [LIACS](https://liacs.leidenuniv.nl/), Leiden University; see the [upstream repository](https://github.com/ai4mde/studio) for the platform and its contributors.
